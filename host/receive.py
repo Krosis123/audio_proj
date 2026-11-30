@@ -5,6 +5,72 @@ import random
 import math
 from collections import Counter
 
+
+
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+PACKET_SIZE = 560
+
+def decrypt_audio_packet(packet, session_key, expected_sequence):
+    if len(packet) != PACKET_SIZE:
+        raise ValueError("Incorrect packet length")
+
+    # Split the packet.
+    aad = packet[:32]
+    ciphertext = packet[32:544]
+    tag = packet[544:560]
+
+    # First 8 header bytes contain the sequence number.
+    sequence = int.from_bytes(aad[:8], "big")
+
+    # Reject missing, duplicated, or reordered packets.
+    if sequence != expected_sequence:
+        raise ValueError("Unexpected packet sequence")
+
+    # Construct the same 96-bit nonce as the FPGA.
+    nonce = b"\x00" * 4 + sequence.to_bytes(8, "big")
+
+    # Verify authentication and decrypt.
+    # Raises InvalidTag if authentication fails.
+    aesgcm = AESGCM(session_key)
+
+    scrambled_be = aesgcm.decrypt(
+        nonce,
+        ciphertext + tag,
+        aad
+    )
+
+    # Our 128-bit assembler packed each 16-bit sample
+    # most-significant byte first.
+    #
+    # Read the affine parameters from the header.
+    a = aad[14]
+    b = aad[15]
+
+    if not (a & 1):
+        raise ValueError("Invalid affine multiplier")
+
+    recovered_pcm = bytearray(512)
+
+    for i in range(256):
+        # Original address of scrambled sample i.
+        original_index = (a * i + b) & 0xFF
+
+        # Convert 16-bit big-endian sample bytes
+        # back to little-endian WAV PCM.
+        high = scrambled_be[2 * i]
+        low = scrambled_be[2 * i + 1]
+
+        recovered_pcm[2 * original_index] = low
+        recovered_pcm[2 * original_index + 1] = high
+
+    return bytes(recovered_pcm)
+
+
+
+
+
 PORT = "COM5"
 BAUD = 921600
 BLOCK_SIZE = 256

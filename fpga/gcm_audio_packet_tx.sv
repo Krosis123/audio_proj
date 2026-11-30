@@ -5,18 +5,15 @@ module gcm_audio_packet_tx (
     input  logic         start,
 
     input  logic [127:0] key,
-
-    // Authenticated metadata, 32 bytes total.
-    // aad0[127:64] contains the packet sequence number.
     input  logic [127:0] aad0,
     input  logic [127:0] aad1,
 
-    // Synchronous scrambled-audio RAM interface.
+    // Scrambled audio RAM
     output logic [7:0]   read_addr,
     output logic         read_en,
     input  logic [15:0]  read_data,
 
-    // Byte-stream output.
+    // UART byte-stream interface
     output logic [7:0]   tx_data,
     output logic         tx_valid,
     input  logic         tx_ready,
@@ -29,7 +26,9 @@ module gcm_audio_packet_tx (
         IDLE,
         LAUNCH,
         COLLECT,
-        TRANSMIT,
+        LOAD_WORD,
+        LOAD_CIPHER,
+        SEND_WORD,
         FINISH
     } state_t;
 
@@ -39,8 +38,6 @@ module gcm_audio_packet_tx (
     logic [127:0] aad0_reg;
     logic [127:0] aad1_reg;
 
-    // 96-bit nonce:
-    // fixed 32-bit prefix + 64-bit packet sequence.
     logic [95:0] nonce;
 
     assign nonce = {
@@ -48,16 +45,19 @@ module gcm_audio_packet_tx (
         aad0_reg[127:64]
     };
 
-    logic engine_start;
+    assign busy = (state != IDLE);
+    assign done = (state == FINISH);
 
+    logic engine_start;
     assign engine_start = (state == LAUNCH);
 
-    // AES audio controller.
+    // --------------------------------------------------
+    // Audio AES-CTR engine
+    // --------------------------------------------------
+
     logic [127:0] audio_cipher;
     logic audio_cipher_valid;
     logic audio_cipher_ready;
-    logic audio_busy;
-    logic audio_done;
 
     aes_audio_controller audio_engine (
         .clk(clk),
@@ -75,20 +75,22 @@ module gcm_audio_packet_tx (
         .cipher_valid(audio_cipher_valid),
         .cipher_ready(audio_cipher_ready),
 
-        .busy(audio_busy),
-        .done(audio_done)
+        .busy(),
+        .done()
     );
 
-    // GCM authentication controller.
+    // --------------------------------------------------
+    // GCM authentication engine
+    // --------------------------------------------------
+
     logic auth_cipher_ready;
     logic auth_tag_valid;
     logic auth_tag_ready;
-    logic [127:0] auth_tag;
 
+    logic [127:0] auth_tag;
     logic [127:0] tag_reg;
 
     logic [5:0] cipher_write_count;
-
     logic cipher_accept;
 
     assign audio_cipher_ready =
@@ -118,7 +120,8 @@ module gcm_audio_packet_tx (
 
         .cipher_block(audio_cipher),
         .cipher_valid(
-            audio_cipher_valid && (state == COLLECT)
+            audio_cipher_valid &&
+            (state == COLLECT)
         ),
         .cipher_ready(auth_cipher_ready),
 
@@ -129,91 +132,108 @@ module gcm_audio_packet_tx (
         .busy()
     );
 
-    // Buffer the complete 512-byte ciphertext.
-    // Each entry holds one 128-bit AES block.
+    // --------------------------------------------------
+    // Ciphertext buffer
+    // 32 entries, each 128 bits wide.
+    // Registered read encourages BRAM inference.
+    // --------------------------------------------------
+
+    (* ram_style = "block" *)
     logic [127:0] cipher_mem [0:31];
 
-    // Output byte position: 0 through 559.
-    logic [9:0] tx_index;
-    logic [9:0] payload_offset;
+    logic [127:0] cipher_read_reg;
+    logic [4:0] cipher_read_addr;
+    logic cipher_read_enable;
 
-    assign payload_offset = tx_index - 10'd32;
+    // Packet word positions:
+    // 0       AAD0
+    // 1       AAD1
+    // 2..33   32 ciphertext words
+    // 34      Authentication tag
 
-    assign tx_valid = (state == TRANSMIT);
-    assign busy = (state != IDLE);
-    assign done = (state == FINISH);
+    logic [5:0] word_index;
 
-    // Packet serialization:
-    // 0..31     AAD header
-    // 32..543   Ciphertext
-    // 544..559  GCM tag
-    always_comb begin
-        tx_data = 8'h00;
+    assign cipher_read_addr =
+        word_index[4:0] - 5'd2;
 
-        if (state == TRANSMIT) begin
+    assign cipher_read_enable =
+        (state == LOAD_WORD) &&
+        (word_index >= 6'd2) &&
+        (word_index <= 6'd33);
 
-            if (tx_index < 10'd16) begin
-                tx_data = aad0_reg[
-                    127 - (tx_index[3:0] * 8) -: 8
-                ];
-            end
+    always_ff @(posedge clk) begin
 
-            else if (tx_index < 10'd32) begin
-                tx_data = aad1_reg[
-                    127 - (tx_index[3:0] * 8) -: 8
-                ];
-            end
-
-            else if (tx_index < 10'd544) begin
-                tx_data = cipher_mem[
-                    payload_offset[8:4]
-                ][
-                    127 - (payload_offset[3:0] * 8) -: 8
-                ];
-            end
-
-            else begin
-                tx_data = tag_reg[
-                    127 - (tx_index[3:0] * 8) -: 8
-                ];
-            end
-
+        if (cipher_accept) begin
+            cipher_mem[cipher_write_count[4:0]]
+                <= audio_cipher;
         end
+
+        if (cipher_read_enable) begin
+            cipher_read_reg <=
+                cipher_mem[cipher_read_addr];
+        end
+
     end
 
+    // --------------------------------------------------
+    // Registered shift-based serializer
+    // --------------------------------------------------
+
+    logic [127:0] shift_reg;
+    logic [3:0] byte_index;
+
+    assign tx_data = shift_reg[127:120];
+    assign tx_valid = (state == SEND_WORD);
+
+    // --------------------------------------------------
+    // Main controller
+    // --------------------------------------------------
+
     always_ff @(posedge clk or negedge reset_n) begin
+
         if (!reset_n) begin
-            state              <= IDLE;
-            key_reg            <= 128'd0;
-            aad0_reg           <= 128'd0;
-            aad1_reg           <= 128'd0;
-            tag_reg            <= 128'd0;
+
+            state <= IDLE;
+
+            key_reg <= 128'd0;
+            aad0_reg <= 128'd0;
+            aad1_reg <= 128'd0;
+
+            tag_reg <= 128'd0;
+
             cipher_write_count <= 6'd0;
-            tx_index           <= 10'd0;
+
+            word_index <= 6'd0;
+            byte_index <= 4'd0;
+            shift_reg <= 128'd0;
+
         end
         else begin
 
-            // Store a ciphertext block only when both
-            // the audio engine and GHASH accept it.
             if (cipher_accept) begin
-                cipher_mem[cipher_write_count[4:0]]
-                    <= audio_cipher;
-
-                cipher_write_count
-                    <= cipher_write_count + 1'b1;
+                cipher_write_count <=
+                    cipher_write_count + 1'b1;
             end
 
             case (state)
 
                 IDLE: begin
+
                     if (start) begin
-                        key_reg            <= key;
-                        aad0_reg           <= aad0;
-                        aad1_reg           <= aad1;
-                        tag_reg            <= 128'd0;
+
+                        key_reg <= key;
+                        aad0_reg <= aad0;
+                        aad1_reg <= aad1;
+
+                        tag_reg <= 128'd0;
+
                         cipher_write_count <= 6'd0;
-                        tx_index           <= 10'd0;
-                        state              <= LAUNCH;
+
+                        word_index <= 6'd0;
+                        byte_index <= 4'd0;
+
+                        state <= LAUNCH;
+
                     end
                 end
 
@@ -222,19 +242,102 @@ module gcm_audio_packet_tx (
                 end
 
                 COLLECT: begin
+
+                    // The GCM engine has processed
+                    // all 32 ciphertext words and
+                    // produced the authentication tag.
+
                     if (auth_tag_ready) begin
-                        tag_reg  <= auth_tag;
-                        tx_index <= 10'd0;
-                        state    <= TRANSMIT;
+
+                        tag_reg <= auth_tag;
+
+                        word_index <= 6'd0;
+                        byte_index <= 4'd0;
+
+                        state <= LOAD_WORD;
+
                     end
                 end
 
-                TRANSMIT: begin
+                LOAD_WORD: begin
+
+                    byte_index <= 4'd0;
+
+                    if (word_index == 6'd0) begin
+
+                        shift_reg <= aad0_reg;
+                        state <= SEND_WORD;
+
+                    end
+
+                    else if (word_index == 6'd1) begin
+
+                        shift_reg <= aad1_reg;
+                        state <= SEND_WORD;
+
+                    end
+
+                    else if (word_index == 6'd34) begin
+
+                        shift_reg <= tag_reg;
+                        state <= SEND_WORD;
+
+                    end
+
+                    else begin
+
+                        // A synchronous RAM read
+                        // happens on this clock edge.
+                        state <= LOAD_CIPHER;
+
+                    end
+
+                end
+
+                LOAD_CIPHER: begin
+
+                    // Read result is now registered.
+                    shift_reg <= cipher_read_reg;
+
+                    state <= SEND_WORD;
+
+                end
+
+                SEND_WORD: begin
+
                     if (tx_ready) begin
-                        if (tx_index == 10'd559)
-                            state <= FINISH;
-                        else
-                            tx_index <= tx_index + 1'b1;
+
+                        if (byte_index == 4'd15) begin
+
+                            byte_index <= 4'd0;
+
+                            if (word_index == 6'd34) begin
+
+                                state <= FINISH;
+
+                            end
+                            else begin
+
+                                word_index <=
+                                    word_index + 1'b1;
+
+                                state <= LOAD_WORD;
+
+                            end
+
+                        end
+                        else begin
+
+                            byte_index <=
+                                byte_index + 1'b1;
+
+                            shift_reg <= {
+                                shift_reg[119:0],
+                                8'h00
+                            };
+
+                        end
+
                     end
                 end
 
@@ -242,9 +345,12 @@ module gcm_audio_packet_tx (
                     state <= IDLE;
                 end
 
-                default: state <= IDLE;
+                default: begin
+                    state <= IDLE;
+                end
 
             endcase
+
         end
     end
 

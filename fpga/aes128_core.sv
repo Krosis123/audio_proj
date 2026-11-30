@@ -288,19 +288,32 @@ module aes128_core (
         endcase
     endfunction
 
-    function automatic logic [127:0] sub_bytes(input logic [127:0] s);
+
+    // ---------------------------------------------------------
+    // SubBytes
+    // ---------------------------------------------------------
+    function automatic logic [127:0] sub_bytes(
+        input logic [127:0] s
+    );
         logic [127:0] t;
         begin
             for (integer j = 0; j < 16; j++) begin
-                t[127 - 8*j -: 8] = aes_sbox(s[127 - 8*j -: 8]);
+                t[127 - 8*j -: 8] =
+                    aes_sbox(s[127 - 8*j -: 8]);
             end
-            return t;
+
+            sub_bytes = t;
         end
     endfunction
 
-    // AES ShiftRows. Each group of four bytes forms one column.
-    function automatic logic [127:0] shift_rows(input logic [127:0] s);
-        return {
+
+    // ---------------------------------------------------------
+    // ShiftRows
+    // ---------------------------------------------------------
+    function automatic logic [127:0] shift_rows(
+        input logic [127:0] s
+    );
+        shift_rows = {
             s[127:120], s[87:80],   s[47:40],   s[7:0],
             s[95:88],   s[55:48],   s[15:8],    s[103:96],
             s[63:56],   s[23:16],   s[111:104], s[71:64],
@@ -308,70 +321,115 @@ module aes128_core (
         };
     endfunction
 
-    function automatic logic [7:0] xtime(input logic [7:0] x);
-        return {x[6:0], 1'b0} ^ (x[7] ? 8'h1b : 8'h00);
+
+    // ---------------------------------------------------------
+    // Multiply by 2 in GF(2^8)
+    // ---------------------------------------------------------
+    function automatic logic [7:0] xtime(
+        input logic [7:0] x
+    );
+        xtime = {x[6:0], 1'b0}
+              ^ (x[7] ? 8'h1b : 8'h00);
     endfunction
 
-    function automatic logic [127:0] mix_columns(input logic [127:0] s);
+
+    // ---------------------------------------------------------
+    // MixColumns
+    // ---------------------------------------------------------
+    function automatic logic [127:0] mix_columns(
+        input logic [127:0] s
+    );
         logic [127:0] t;
         logic [7:0] a0, a1, a2, a3;
+
         begin
             for (integer c = 0; c < 4; c++) begin
+
                 a0 = s[127 - 32*c -: 8];
                 a1 = s[119 - 32*c -: 8];
                 a2 = s[111 - 32*c -: 8];
                 a3 = s[103 - 32*c -: 8];
 
-                t[127 - 32*c -: 8] = xtime(a0) ^ (xtime(a1) ^ a1) ^ a2 ^ a3;
-                t[119 - 32*c -: 8] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3;
-                t[111 - 32*c -: 8] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3);
-                t[103 - 32*c -: 8] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3);
+                t[127 - 32*c -: 8] =
+                    xtime(a0) ^
+                    (xtime(a1) ^ a1) ^
+                    a2 ^ a3;
+
+                t[119 - 32*c -: 8] =
+                    a0 ^ xtime(a1) ^
+                    (xtime(a2) ^ a2) ^ a3;
+
+                t[111 - 32*c -: 8] =
+                    a0 ^ a1 ^ xtime(a2) ^
+                    (xtime(a3) ^ a3);
+
+                t[103 - 32*c -: 8] =
+                    (xtime(a0) ^ a0) ^
+                    a1 ^ a2 ^ xtime(a3);
             end
-            return t;
+
+            mix_columns = t;
         end
     endfunction
 
-    function automatic logic [7:0] rcon(input logic [3:0] r);
+
+    // ---------------------------------------------------------
+    // AES round constants
+    // ---------------------------------------------------------
+    function automatic logic [7:0] rcon(
+        input logic [3:0] r
+    );
         case (r)
-            4'd1:  return 8'h01;
-            4'd2:  return 8'h02;
-            4'd3:  return 8'h04;
-            4'd4:  return 8'h08;
-            4'd5:  return 8'h10;
-            4'd6:  return 8'h20;
-            4'd7:  return 8'h40;
-            4'd8:  return 8'h80;
-            4'd9:  return 8'h1b;
-            4'd10: return 8'h36;
-            default: return 8'h00;
+            4'd1:  rcon = 8'h01;
+            4'd2:  rcon = 8'h02;
+            4'd3:  rcon = 8'h04;
+            4'd4:  rcon = 8'h08;
+            4'd5:  rcon = 8'h10;
+            4'd6:  rcon = 8'h20;
+            4'd7:  rcon = 8'h40;
+            4'd8:  rcon = 8'h80;
+            4'd9:  rcon = 8'h1b;
+            4'd10: rcon = 8'h36;
+            default: rcon = 8'h00;
         endcase
     endfunction
 
-    // Expand the prior 128-bit round key into the next round key.
+
+    // ---------------------------------------------------------
+    // AES-128 key expansion
+    // ---------------------------------------------------------
     function automatic logic [127:0] expand_key(
         input logic [127:0] k,
         input logic [3:0]   r
     );
         logic [31:0] w0, w1, w2, w3;
         logic [31:0] t, n0, n1, n2, n3;
+
         begin
             w0 = k[127:96];
             w1 = k[95:64];
             w2 = k[63:32];
             w3 = k[31:0];
 
-            // RotWord then SubWord then XOR Rcon into the first byte.
-            t = {aes_sbox(w3[23:16]), aes_sbox(w3[15:8]),
-                  aes_sbox(w3[7:0]), aes_sbox(w3[31:24])};
+            // RotWord, SubWord, and Rcon
+            t = {
+                aes_sbox(w3[23:16]),
+                aes_sbox(w3[15:8]),
+                aes_sbox(w3[7:0]),
+                aes_sbox(w3[31:24])
+            };
+
             t[31:24] = t[31:24] ^ rcon(r);
 
             n0 = w0 ^ t;
             n1 = w1 ^ n0;
             n2 = w2 ^ n1;
             n3 = w3 ^ n2;
-            return {n0, n1, n2, n3};
+
+            expand_key = {n0, n1, n2, n3};
         end
     endfunction
+
 
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
